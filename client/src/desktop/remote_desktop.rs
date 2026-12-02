@@ -95,9 +95,9 @@ use zbus::wire::{
     as_variant::{self, optional},
 };
 
-use super::{
-    HandleToken, PersistMode, Request, Session, screencast::Stream, session::SessionPortal,
-};
+#[cfg(feature = "screencast")]
+use super::screencast::Stream;
+use super::{HandleToken, PersistMode, Request, Session, session::SessionPortal};
 use crate::{
     Error, WindowIdentifier,
     desktop::session::{CreateSessionOptions, CreateSessionResponse},
@@ -264,6 +264,7 @@ pub struct StartOptions {
 pub struct SelectedDevices {
     #[serde(default, with = "as_variant")]
     devices: DeviceType,
+    #[cfg(feature = "screencast")]
     #[serde(default, with = "as_variant")]
     streams: Vec<Stream>,
     #[serde(default, with = "optional")]
@@ -279,6 +280,8 @@ impl SelectedDevices {
     }
 
     /// The selected streams if a ScreenCast portal is used on the same session
+    #[cfg(feature = "screencast")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "screencast")))]
     pub fn streams(&self) -> &[Stream] {
         &self.streams
     }
