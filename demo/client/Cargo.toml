@@ -44,7 +44,7 @@ async-channel = "2.5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 formatx = "0.4"
 futures-util.workspace = true
-gettext-rs = { version = "0.8", features = ["gettext-system"] }
+gettext-rs = { version = "0.9", features = ["gettext-system"] }
 gst = { package = "gstreamer", version = "0.25" }
 gst4gtk = { package = "gst-plugin-gtk4", version = "0.15", features = [
     "wayland",
