@@ -620,7 +620,7 @@ impl SelectedFiles {
     }
 
     /// The current filter.
-    pub fn get_current_filter(&self) -> Option<&FileFilter> {
+    pub fn current_filter(&self) -> Option<&FileFilter> {
         self.current_filter.as_ref()
     }
 
@@ -641,7 +641,7 @@ impl SelectedFiles {
 
     /// Sets the current filter.
     #[cfg(feature = "backend")]
-    pub fn current_filter(mut self, value: impl Into<Option<FileFilter>>) -> Self {
+    pub fn set_current_filter(mut self, value: impl Into<Option<FileFilter>>) -> Self {
         self.current_filter = value.into();
         self
     }
