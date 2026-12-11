@@ -8,7 +8,10 @@ use ashpd::{
     WindowIdentifier,
     desktop::{
         PersistMode, Session,
-        screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream},
+        screencast::{
+            AudioType, CursorMode, ExcludeSelfMode, MediaType, Screencast, SelectSourcesOptions,
+            SourceType, Stream,
+        },
     },
 };
 use futures_util::lock::Mutex;
@@ -16,7 +19,7 @@ use gtk::glib::{self, clone};
 
 use crate::{
     portals::spawn_tokio,
-    widgets::{CameraPaintable, PortalPage, PortalPageExt, PortalPageImpl},
+    widgets::{AudioLevel, CameraPaintable, PortalPage, PortalPageExt, PortalPageImpl},
 };
 
 mod imp {
@@ -42,6 +45,14 @@ mod imp {
         pub cursor_mode_combo: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub persist_mode_combo: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub audio_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub system_audio_check: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        pub application_audio_check: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        pub exclude_self_switch: TemplateChild<adw::SwitchRow>,
         pub session_token: Arc<Mutex<Option<String>>>,
     }
 
@@ -81,6 +92,9 @@ mod imp {
                 widget,
                 async move {
                     let imp = widget.imp();
+                    if let Ok((audio_types, exclude_self_modes)) = available_audio_types().await {
+                        widget.set_available_audio_types(audio_types, exclude_self_modes);
+                    }
                     if let Ok((cursor_modes, source_types)) = available_types().await {
                         imp.virtual_check
                             .set_sensitive(source_types.contains(SourceType::VIRTUAL));
@@ -165,6 +179,33 @@ impl ScreenCastPage {
         }
     }
 
+    fn set_available_audio_types(&self, available: AudioType, exclude_self_modes: ExcludeSelfMode) {
+        let imp = self.imp();
+        set_audio_checks_sensitive(
+            available,
+            &imp.system_audio_check,
+            &imp.application_audio_check,
+        );
+        imp.audio_group
+            .set_visible(available.intersects(AudioType::SYSTEM | AudioType::APPLICATION));
+        imp.exclude_self_switch
+            .set_visible(exclude_self_modes.contains(ExcludeSelfMode::AUDIO));
+    }
+
+    /// Returns the selected audio types, `None` when audio isn't offered.
+    fn selected_audio_types(&self) -> Option<AudioType> {
+        let imp = self.imp();
+        imp.audio_group
+            .is_visible()
+            .then(|| checked_audio_types(&imp.system_audio_check, &imp.application_audio_check))
+    }
+
+    fn selected_exclude_self(&self) -> Option<ExcludeSelfMode> {
+        let imp = self.imp();
+        (imp.exclude_self_switch.is_visible() && imp.exclude_self_switch.is_active())
+            .then_some(ExcludeSelfMode::AUDIO)
+    }
+
     fn selected_persist_mode(&self) -> PersistMode {
         match self.imp().persist_mode_combo.selected() {
             0 => PersistMode::DoNot,
@@ -182,7 +223,11 @@ impl ScreenCastPage {
         match self.screencast().await {
             Ok((streams, fd, session)) => {
                 self.success("Screen cast session started successfully");
-                streams.iter().for_each(|stream: &Stream| {
+                let (audio_streams, video_streams): (Vec<&Stream>, Vec<&Stream>) = streams
+                    .iter()
+                    .partition(|stream| *stream.media_type() == MediaType::Audio);
+                for stream in video_streams {
+                    let page = gtk::Box::new(gtk::Orientation::Vertical, 0);
                     let paintable = CameraPaintable::default();
                     let picture = gtk::Picture::builder()
                         .paintable(&paintable)
@@ -190,8 +235,20 @@ impl ScreenCastPage {
                         .vexpand(true)
                         .build();
                     paintable.set_pipewire_node_id(fd.as_fd(), Some(stream.pipe_wire_node_id()));
-                    imp.streams_carousel.append(&picture);
-                });
+                    page.append(&picture);
+
+                    // Audio pairs with video by mapping id.
+                    if let Some(audio_stream) = audio_streams.iter().find(|audio_stream| {
+                        audio_stream.mapping_id().is_some()
+                            && audio_stream.mapping_id() == stream.mapping_id()
+                    }) {
+                        let audio_level = AudioLevel::default();
+                        audio_level
+                            .set_pipewire_node_id(fd.as_fd(), audio_stream.pipe_wire_node_id());
+                        page.append(&audio_level);
+                    }
+                    imp.streams_carousel.append(&page);
+                }
 
                 imp.response_group.set_visible(true);
 
@@ -222,22 +279,23 @@ impl ScreenCastPage {
             })
             .await;
         }
-        if let Some(mut child) = imp.streams_carousel.first_child() {
-            loop {
-                let picture = child.downcast_ref::<gtk::Picture>().unwrap();
-                let paintable = picture
-                    .paintable()
+        // Each page is a stream's picture, then its audio level if any.
+        while imp.streams_carousel.n_pages() > 0 {
+            let page = imp.streams_carousel.nth_page(0);
+            let mut child = page.first_child();
+            while let Some(widget) = child {
+                if let Some(paintable) = widget
+                    .downcast_ref::<gtk::Picture>()
+                    .and_then(|picture| picture.paintable())
                     .and_downcast::<CameraPaintable>()
-                    .unwrap();
-                paintable.close_pipeline();
-                imp.streams_carousel.remove(picture);
-
-                if let Some(next_child) = child.next_sibling() {
-                    child = next_child;
-                } else {
-                    break;
+                {
+                    paintable.close_pipeline();
+                } else if let Some(audio_level) = widget.downcast_ref::<AudioLevel>() {
+                    audio_level.close_pipeline();
                 }
+                child = widget.next_sibling();
             }
+            imp.streams_carousel.remove(&page);
         }
 
         imp.response_group.set_visible(false);
@@ -249,6 +307,8 @@ impl ScreenCastPage {
         let cursor_mode = self.selected_cursor_mode();
         let persist_mode = self.selected_persist_mode();
         let multiple = imp.multiple_switch.is_active();
+        let audio_types = self.selected_audio_types();
+        let exclude_self = self.selected_exclude_self();
 
         let root = self.native().unwrap();
 
@@ -272,7 +332,9 @@ impl ScreenCastPage {
                         .set_sources(sources)
                         .set_multiple(multiple)
                         .set_restore_token(prev_token.as_deref())
-                        .set_persist_mode(persist_mode),
+                        .set_persist_mode(persist_mode)
+                        .set_audio_types(audio_types)
+                        .set_exclude_self(exclude_self),
                 )
                 .await?;
             let response = proxy
@@ -306,6 +368,44 @@ pub async fn available_types() -> ashpd::Result<(CursorMode, SourceType)> {
         let source_types = proxy.available_source_types().await?;
 
         ashpd::Result::Ok((cursor_modes, source_types))
+    })
+    .await
+}
+
+pub fn set_audio_checks_sensitive(
+    available: AudioType,
+    system: &gtk::CheckButton,
+    application: &gtk::CheckButton,
+) {
+    system.set_sensitive(available.contains(AudioType::SYSTEM));
+    application.set_sensitive(available.contains(AudioType::APPLICATION));
+}
+
+pub fn checked_audio_types(system: &gtk::CheckButton, application: &gtk::CheckButton) -> AudioType {
+    let mut audio_types = AudioType::empty();
+    for (check, audio_type) in [
+        (system, AudioType::SYSTEM),
+        (application, AudioType::APPLICATION),
+    ] {
+        if check.is_sensitive() && check.is_active() {
+            audio_types.insert(audio_type);
+        }
+    }
+    if audio_types.is_empty() {
+        AudioType::NONE
+    } else {
+        audio_types
+    }
+}
+
+pub async fn available_audio_types() -> ashpd::Result<(AudioType, ExcludeSelfMode)> {
+    spawn_tokio(async move {
+        let proxy = Screencast::new().await?;
+
+        let audio_types = proxy.available_audio_types().await?;
+        let exclude_self_modes = proxy.available_exclude_self_modes().await?;
+
+        ashpd::Result::Ok((audio_types, exclude_self_modes))
     })
     .await
 }

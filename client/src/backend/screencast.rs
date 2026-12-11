@@ -14,7 +14,9 @@ use crate::{
     desktop::{
         CreateSessionOptions, HandleToken,
         request::Response,
-        screencast::{CursorMode, SelectSourcesOptions, SourceType, StartCastOptions, Streams},
+        screencast::{
+            AudioType, CursorMode, SelectSourcesOptions, SourceType, StartCastOptions, Streams,
+        },
     },
     wire::{Optional, OwnedObjectPath, Type},
 };
@@ -30,6 +32,13 @@ pub trait ScreencastImpl: RequestImpl + SessionImpl {
 
     #[doc(alias = "AvailableCursorModes")]
     fn available_cursor_mode(&self) -> CursorMode;
+
+    /// The audio types the backend can give a source. Empty by default: no
+    /// audio.
+    #[doc(alias = "AvailableAudioTypes")]
+    fn available_audio_types(&self) -> AudioType {
+        AudioType::empty()
+    }
 
     #[doc(alias = "CreateSession")]
     async fn create_session(
@@ -100,9 +109,15 @@ impl ScreencastInterface {
         imp.available_cursor_mode()
     }
 
+    #[zbus(property(emits_changed_signal = "const"), name = "AvailableAudioTypes")]
+    fn available_audio_types(&self) -> AudioType {
+        let imp = Arc::clone(&self.imp);
+        imp.available_audio_types()
+    }
+
     #[zbus(property(emits_changed_signal = "const"), name = "version")]
     fn version(&self) -> u32 {
-        6
+        7
     }
 
     #[zbus(name = "CreateSession")]
