@@ -94,6 +94,86 @@ bitflags::bitflags! {
     }
 }
 
+#[doc(alias = "XdpAudioType")]
+/// A bit flag for the audio types a screen cast can carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+pub struct AudioType(u32);
+
+bitflags::bitflags! {
+    impl AudioType: u32 {
+        #[doc(alias = "XDP_AUDIO_TYPE_NONE")]
+        /// No audio. It can't be combined with the other types.
+        const NONE = 1;
+        #[doc(alias = "XDP_AUDIO_TYPE_SYSTEM")]
+        /// The audio stream carries the audio output of every application.
+        const SYSTEM = 2;
+        #[doc(alias = "XDP_AUDIO_TYPE_APPLICATION")]
+        /// The audio stream of a window carries the audio output of its
+        /// application.
+        const APPLICATION = 4;
+    }
+}
+
+#[doc(alias = "XdpExcludeSelfMode")]
+/// A bit flag for the caller's own content to leave out of a screen cast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+pub struct ExcludeSelfMode(u32);
+
+bitflags::bitflags! {
+    impl ExcludeSelfMode: u32 {
+        #[doc(alias = "XDP_EXCLUDE_SELF_MODE_NONE")]
+        /// The screen cast includes what the caller produces, like any other
+        /// application's.
+        const NONE = 1;
+        #[doc(alias = "XDP_EXCLUDE_SELF_MODE_AUDIO")]
+        /// The audio streams leave out the caller's audio output streams.
+        const AUDIO = 2;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Type)]
+#[zbus(signature = "s")]
+#[non_exhaustive]
+/// The type of media a [`Stream`] carries.
+pub enum MediaType {
+    #[default]
+    /// A video stream.
+    #[doc(alias = "video")]
+    Video,
+    /// An audio stream.
+    #[doc(alias = "audio")]
+    Audio,
+    /// A media type added in a later version of the interface.
+    Other(String),
+}
+
+impl Serialize for MediaType {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Other(other) => other.as_str(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for MediaType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let media_type = String::deserialize(deserializer)?;
+        Ok(match media_type.as_str() {
+            "video" => Self::Video,
+            "audio" => Self::Audio,
+            _ => Self::Other(media_type),
+        })
+    }
+}
+
 #[derive(Serialize, Type, Debug, Default)]
 /// Specified options for a [`Screencast::open_pipe_wire_remote`] request.
 #[zbus(signature = "dict")]
@@ -122,6 +202,14 @@ pub struct SelectSourcesOptions {
     restore_data: Option<(String, u32, OwnedVariant)>,
     #[serde(default, with = "optional", skip_serializing_if = "Option::is_none")]
     persist_mode: Option<PersistMode>,
+    #[serde(default, with = "optional", skip_serializing_if = "Option::is_none")]
+    audio_types: Option<AudioType>,
+    #[serde(
+        with = "optional",
+        skip_serializing_if = "Option::is_none",
+        skip_deserializing
+    )]
+    exclude_self: Option<ExcludeSelfMode>,
 }
 
 impl SelectSourcesOptions {
@@ -181,6 +269,34 @@ impl SelectSourcesOptions {
     #[must_use]
     pub fn set_restore_token<'a>(mut self, token: impl Into<Option<&'a str>>) -> Self {
         self.restore_token = token.into().map(ToOwned::to_owned);
+        self
+    }
+
+    /// Sets the audio types to record, among
+    /// [`Screencast::available_audio_types`]. The call fails if a requested
+    /// source type accepts none of them.
+    ///
+    /// Only available since interface version 7.
+    #[must_use]
+    pub fn set_audio_types(mut self, audio_types: impl Into<Option<AudioType>>) -> Self {
+        self.audio_types = audio_types.into();
+        self
+    }
+
+    /// Gets the audio types to record.
+    #[cfg(feature = "backend")]
+    pub fn audio_types(&self) -> Option<AudioType> {
+        self.audio_types
+    }
+
+    /// Sets the caller's own content to leave out, among
+    /// [`Screencast::available_exclude_self_modes`]. The call fails if the
+    /// portal can't identify the caller.
+    ///
+    /// Only available since interface version 7.
+    #[must_use]
+    pub fn set_exclude_self(mut self, exclude_self: impl Into<Option<ExcludeSelfMode>>) -> Self {
+        self.exclude_self = exclude_self.into();
         self
     }
 
@@ -335,6 +451,10 @@ impl Stream {
     }
 
     /// The stream mapping id.
+    ///
+    /// An audio stream has the same mapping id as the video stream of its
+    /// source: use it, not the order of the streams, to associate audio with
+    /// video.
     pub fn mapping_id(&self) -> Option<&str> {
         self.1.mapping_id.as_deref()
     }
@@ -351,6 +471,25 @@ impl Stream {
     pub fn pipewire_serial(&self) -> Option<u64> {
         self.1.pipewire_serial
     }
+
+    /// The type of media the stream carries. Streams without it are video
+    /// streams.
+    pub fn media_type(&self) -> &MediaType {
+        self.1.media_type.as_ref().unwrap_or(&MediaType::Video)
+    }
+
+    /// The type of the audio an audio stream carries. Only available since
+    /// interface version 7.
+    pub fn audio_type(&self) -> Option<AudioType> {
+        self.1.audio_type
+    }
+
+    /// The audio source of the stream, as a backend returns it. The portal
+    /// turns it into an audio stream.
+    #[cfg(feature = "backend")]
+    pub fn audio_source(&self) -> Option<&AudioSource> {
+        self.1.audio_source.as_ref()
+    }
 }
 
 impl Debug for Stream {
@@ -361,6 +500,10 @@ impl Debug for Stream {
             .field("size", &self.size())
             .field("source_type", &self.source_type())
             .field("id", &self.id())
+            .field("mapping_id", &self.mapping_id())
+            .field("pipewire_serial", &self.pipewire_serial())
+            .field("media_type", &self.media_type())
+            .field("audio_type", &self.audio_type())
             .finish()
     }
 }
@@ -385,6 +528,60 @@ struct StreamProperties {
         rename = "pipewire-serial"
     )]
     pipewire_serial: Option<u64>,
+    #[serde(default, with = "optional", skip_serializing_if = "Option::is_none")]
+    media_type: Option<MediaType>,
+    #[serde(default, with = "optional", skip_serializing_if = "Option::is_none")]
+    audio_type: Option<AudioType>,
+    #[cfg(feature = "backend")]
+    #[serde(default, with = "optional", skip_serializing_if = "Option::is_none")]
+    audio_source: Option<AudioSource>,
+}
+
+#[cfg(feature = "backend")]
+#[cfg_attr(docsrs, doc(cfg(feature = "backend")))]
+#[derive(Clone, Serialize, Deserialize, Type, Debug)]
+#[zbus(signature = "dict")]
+/// The audio source of a video stream that a backend returns, when the user
+/// agreed to share the audio of the stream's source. The portal creates the
+/// audio stream from it.
+pub struct AudioSource {
+    #[serde(default, with = "optional", skip_serializing_if = "Option::is_none")]
+    audio_type: Option<AudioType>,
+    #[serde(default, with = "optional", skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+}
+
+#[cfg(feature = "backend")]
+#[cfg_attr(docsrs, doc(cfg(feature = "backend")))]
+impl AudioSource {
+    /// An [`AudioType::SYSTEM`] audio source: the audio output of every
+    /// application.
+    pub fn system() -> Self {
+        Self {
+            audio_type: Some(AudioType::SYSTEM),
+            pid: None,
+        }
+    }
+
+    /// An [`AudioType::APPLICATION`] audio source: the audio of the
+    /// application whose window's client process is `pid`.
+    pub fn application(pid: u32) -> Self {
+        Self {
+            audio_type: Some(AudioType::APPLICATION),
+            pid: Some(pid),
+        }
+    }
+
+    /// The audio type of the source.
+    pub fn audio_type(&self) -> Option<AudioType> {
+        self.audio_type
+    }
+
+    /// The pid of the window's client process, for
+    /// [`AudioType::APPLICATION`].
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
 }
 
 /// A [builder-pattern] type to construct a PipeWire stream [`Stream`].
@@ -411,6 +608,9 @@ impl StreamBuilder {
                     source_type: None,
                     mapping_id: None,
                     pipewire_serial: None,
+                    media_type: None,
+                    audio_type: None,
+                    audio_source: None,
                 },
             ),
         }
@@ -451,6 +651,13 @@ impl StreamBuilder {
     /// Set the stream's optional PipeWire object serial.
     pub fn pipewire_serial(mut self, pipewire_serial: impl Into<Option<u64>>) -> Self {
         self.stream.1.pipewire_serial = pipewire_serial.into();
+        self
+    }
+
+    /// Set the stream's optional audio source. The portal fails Start unless
+    /// the stream's [`source_type`](Self::source_type) accepts its audio type.
+    pub fn audio_source(mut self, audio_source: impl Into<Option<AudioSource>>) -> Self {
+        self.stream.1.audio_source = audio_source.into();
         self
     }
 
@@ -625,6 +832,34 @@ impl Screencast {
     #[doc(alias = "AvailableSourceTypes")]
     pub async fn available_source_types(&self) -> Result<SourceType, Error> {
         self.0.property::<SourceType>("AvailableSourceTypes").await
+    }
+
+    /// Available audio types. [`AudioType::NONE`] alone means that no audio
+    /// can be shared.
+    ///
+    /// # Specifications
+    ///
+    /// See also [`AvailableAudioTypes`](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html#org-freedesktop-portal-screencast-availableaudiotypes).
+    #[doc(alias = "AvailableAudioTypes")]
+    #[doc(alias = "xdp_portal_get_screencast_audio_types")]
+    pub async fn available_audio_types(&self) -> Result<AudioType, Error> {
+        self.0
+            .property_versioned::<AudioType>("AvailableAudioTypes", 7)
+            .await
+    }
+
+    /// Available modes to leave the caller's own content out of the screen
+    /// cast.
+    ///
+    /// # Specifications
+    ///
+    /// See also [`AvailableExcludeSelfModes`](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html#org-freedesktop-portal-screencast-availableexcludeselfmodes).
+    #[doc(alias = "AvailableExcludeSelfModes")]
+    #[doc(alias = "xdp_portal_get_screencast_exclude_self_modes")]
+    pub async fn available_exclude_self_modes(&self) -> Result<ExcludeSelfMode, Error> {
+        self.0
+            .property_versioned::<ExcludeSelfMode>("AvailableExcludeSelfModes", 7)
+            .await
     }
 }
 
