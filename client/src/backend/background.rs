@@ -12,7 +12,7 @@ use crate::{
         request::{Request, RequestImpl},
     },
     desktop::{HandleToken, Response},
-    wire::{OwnedObjectPath, Type, as_variant},
+    wire::{OwnedObjectPath, OwnedVariant, Type, as_variant},
     zbus::object_server::SignalEmitter,
 };
 
@@ -43,6 +43,12 @@ pub enum AppState {
     Background = 0,
     Running = 1,
     Active = 2,
+}
+
+impl From<AppState> for OwnedVariant {
+    fn from(value: AppState) -> Self {
+        (value as u32).into()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
@@ -123,7 +129,7 @@ impl BackgroundInterface {
     async fn get_app_state(
         &self,
         #[zbus(header)] header: Header<'_>,
-    ) -> Result<HashMap<MaybeAppID, AppState>, PortalError> {
+    ) -> Result<HashMap<MaybeAppID, OwnedVariant>, PortalError> {
         self.inner
             .caller_authorization
             .authorize(&self.inner.cnx, &header)
@@ -135,7 +141,11 @@ impl BackgroundInterface {
 
         #[cfg(feature = "tracing")]
         tracing::debug!("Background::GetAppState returned {:#?}", response);
-        response
+        response.map(|apps| {
+            apps.into_iter()
+                .map(|(app_id, state)| (app_id, OwnedVariant::from(state)))
+                .collect()
+        })
     }
 
     #[zbus(out_args("response", "results"))]
@@ -193,4 +203,36 @@ impl BackgroundInterface {
 
     #[zbus(signal)]
     async fn running_applications_changed(signal_ctxt: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use zbus::{
+        OwnedVariant, Type,
+        wire::{LE, serialized::Context, to_bytes},
+    };
+
+    use super::*;
+
+    #[test]
+    fn app_state_is_sent_as_variant() {
+        assert_eq!(
+            <HashMap<MaybeAppID, OwnedVariant>>::SIGNATURE.to_string(),
+            "a{sv}"
+        );
+
+        let apps: HashMap<MaybeAppID, OwnedVariant> = HashMap::from([(
+            MaybeAppID::from("org.example.Background"),
+            AppState::Background.into(),
+        )]);
+        let encoded = to_bytes(Context::new(LE, 0), &apps).unwrap();
+        let decoded: HashMap<String, OwnedVariant> = encoded.deserialize().unwrap().0;
+
+        assert_eq!(
+            u32::try_from(&decoded["org.example.Background"]).unwrap(),
+            0
+        );
+    }
 }
