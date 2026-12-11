@@ -12,7 +12,7 @@ use crate::{
         request::{Request, RequestImpl},
     },
     desktop::{HandleToken, Response},
-    wire::{OwnedObjectPath, Type, as_variant},
+    wire::{OwnedObjectPath, OwnedVariant, Type, as_variant},
     zbus::object_server::SignalEmitter,
 };
 
@@ -130,7 +130,7 @@ impl BackgroundInterface {
     async fn get_app_state(
         &self,
         #[zbus(header)] header: Header<'_>,
-    ) -> Result<HashMap<MaybeAppID, AppState>, PortalError> {
+    ) -> Result<HashMap<MaybeAppID, OwnedVariant>, PortalError> {
         self.inner
             .caller_authorization
             .authorize(&self.inner.cnx, &header)
@@ -142,7 +142,11 @@ impl BackgroundInterface {
 
         #[cfg(feature = "tracing")]
         tracing::debug!("Background::GetAppState returned {:#?}", response);
-        response
+        response.map(|apps| {
+            apps.into_iter()
+                .map(|(app_id, state)| (app_id, OwnedVariant::from(state as u32)))
+                .collect()
+        })
     }
 
     #[zbus(out_args("response", "results"))]
