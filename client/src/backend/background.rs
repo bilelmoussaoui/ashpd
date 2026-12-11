@@ -95,20 +95,27 @@ impl BackgroundInterface {
     pub fn new(imp: Arc<dyn BackgroundImpl>, inner: IfaceInner) -> Self {
         Self { imp, inner }
     }
+}
 
-    pub async fn changed(&self) -> zbus::Result<()> {
-        let object_server = self.inner.cnx.object_server();
-        let iface_ref = object_server
-            .interface::<_, Self>(crate::proxy::DESKTOP_PATH)
-            .await?;
-        Self::running_applications_changed(iface_ref.signal_emitter()).await
+pub(crate) struct BackgroundSignals {
+    cnx: zbus::Connection,
+}
+
+impl BackgroundSignals {
+    pub fn new(cnx: zbus::Connection) -> Self {
+        Self { cnx }
     }
 }
 
 #[async_trait]
-impl BackgroundSignalEmitter for BackgroundInterface {
+impl BackgroundSignalEmitter for BackgroundSignals {
     async fn emit_changed(&self) -> zbus::Result<()> {
-        self.changed().await
+        let iface_ref = self
+            .cnx
+            .object_server()
+            .interface::<_, BackgroundInterface>(crate::proxy::DESKTOP_PATH)
+            .await?;
+        BackgroundInterface::running_applications_changed(iface_ref.signal_emitter()).await
     }
 }
 
