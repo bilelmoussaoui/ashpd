@@ -580,15 +580,9 @@ pub struct SelectedFiles {
     uris: Vec<Uri>,
     #[serde(default, with = "as_variant", skip_serializing_if = "Vec::is_empty")]
     choices: Vec<(String, String)>,
-    // Backend-only fields
-    /// Not relevant for SaveFiles
-    #[serde(
-        default,
-        with = "optional",
-        skip_serializing_if = "Option::is_none",
-        skip_deserializing
-    )]
+    #[serde(default, with = "optional", skip_serializing_if = "Option::is_none")]
     current_filter: Option<FileFilter>,
+    // Backend-only fields
     /// Only relevant for OpenFile
     #[serde(
         default,
@@ -625,6 +619,11 @@ impl SelectedFiles {
         &self.choices
     }
 
+    /// The current filter.
+    pub fn current_filter(&self) -> Option<&FileFilter> {
+        self.current_filter.as_ref()
+    }
+
     /// Adds a URI to the selected files.
     #[cfg(feature = "backend")]
     pub fn uri(mut self, value: Uri) -> Self {
@@ -642,7 +641,7 @@ impl SelectedFiles {
 
     /// Sets the current filter.
     #[cfg(feature = "backend")]
-    pub fn current_filter(mut self, value: impl Into<Option<FileFilter>>) -> Self {
+    pub fn set_current_filter(mut self, value: impl Into<Option<FileFilter>>) -> Self {
         self.current_filter = value.into();
         self
     }
