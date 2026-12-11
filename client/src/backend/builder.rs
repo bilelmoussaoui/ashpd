@@ -17,7 +17,7 @@ pub struct Builder {
     access_impl: Option<Arc<dyn crate::backend::access::AccessImpl>>,
     app_chooser_impl: Option<Arc<dyn crate::backend::app_chooser::AppChooserImpl>>,
     #[cfg(feature = "background")]
-    background_impl: Option<Arc<dyn crate::backend::background::BackgroundImpl>>,
+    background_impl: Option<Box<dyn crate::backend::background::BackgroundImpl>>,
     #[cfg(feature = "email")]
     email_impl: Option<Arc<dyn crate::backend::email::EmailImpl>>,
     #[cfg(feature = "file_chooser")]
@@ -150,7 +150,7 @@ impl Builder {
         mut self,
         imp: impl crate::backend::background::BackgroundImpl + 'static,
     ) -> Self {
-        self.background_impl = Some(Arc::new(imp));
+        self.background_impl = Some(Box::new(imp));
         self
     }
 
@@ -295,8 +295,12 @@ impl Builder {
         }
 
         #[cfg(feature = "background")]
-        if let Some(imp) = self.background_impl {
-            let portal = crate::backend::background::BackgroundInterface::new(imp, inner.clone());
+        if let Some(mut imp) = self.background_impl {
+            imp.set_signal_emitter(Arc::new(
+                crate::backend::background::BackgroundSignals::new(connection.clone()),
+            ));
+            let portal =
+                crate::backend::background::BackgroundInterface::new(imp.into(), inner.clone());
             #[cfg(feature = "tracing")]
             tracing::debug!("Serving interface `org.freedesktop.impl.portal.Background`");
             object_server
