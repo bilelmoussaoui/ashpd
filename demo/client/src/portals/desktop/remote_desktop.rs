@@ -1,4 +1,8 @@
-use std::sync::Arc;
+use std::{
+    cell::{Cell, RefCell},
+    os::fd::{AsFd, OwnedFd},
+    sync::Arc,
+};
 
 use adw::{prelude::*, subclass::prelude::*};
 use ashpd::{
@@ -7,20 +11,25 @@ use ashpd::{
         PersistMode, Session,
         clipboard::Clipboard,
         remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions},
-        screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType, Stream},
+        screencast::{
+            AudioType, CursorMode, ExcludeSelfMode, MediaType, Screencast, SelectSourcesOptions,
+            SourceType, Stream,
+        },
     },
 };
 use futures_util::lock::Mutex;
 use gtk::glib::{self, clone};
 
 use crate::{
-    portals::spawn_tokio,
-    widgets::{PortalPage, PortalPageExt, PortalPageImpl},
+    portals::{desktop::screencast::checked_audio_types, spawn_tokio},
+    widgets::{AudioLevel, PortalPage, PortalPageExt, PortalPageImpl},
 };
 
 mod imp {
     use super::*;
-    use crate::portals::desktop::screencast::available_types;
+    use crate::portals::desktop::screencast::{
+        available_audio_types, available_types, set_audio_checks_sensitive,
+    };
 
     #[derive(Debug, Default, gtk::CompositeTemplate)]
     #[template(resource = "/com/belmoussaoui/ashpd/demo/remote_desktop.ui")]
@@ -48,7 +57,18 @@ mod imp {
         pub cursor_mode_combo: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub persist_mode_combo: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub audio_group: TemplateChild<adw::PreferencesGroup>,
+        #[template_child]
+        pub system_audio_check: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        pub application_audio_check: TemplateChild<gtk::CheckButton>,
+        #[template_child]
+        pub exclude_self_switch: TemplateChild<adw::SwitchRow>,
         pub session_token: Arc<Mutex<Option<String>>>,
+        /// Whether the portal offers any audio type.
+        pub audio_offered: Cell<bool>,
+        pub audio_rows: RefCell<Vec<(adw::ActionRow, AudioLevel)>>,
     }
 
     #[glib::object_subclass]
@@ -76,7 +96,13 @@ mod imp {
     impl ObjectImpl for RemoteDesktopPage {
         fn constructed(&self) {
             self.parent_constructed();
-            self.obj().action_set_enabled("remote_desktop.stop", false);
+            let obj = self.obj();
+            obj.action_set_enabled("remote_desktop.stop", false);
+            self.screencast_switch.connect_active_notify(clone!(
+                #[weak]
+                obj,
+                move |_| obj.update_audio_rows()
+            ));
         }
     }
     impl WidgetImpl for RemoteDesktopPage {
@@ -105,6 +131,20 @@ mod imp {
                             model.append("Embedded");
                         }
                         imp.cursor_mode_combo.set_model(Some(&model));
+                    }
+
+                    if let Ok((audio_types, exclude_self_modes)) = available_audio_types().await {
+                        set_audio_checks_sensitive(
+                            audio_types,
+                            &imp.system_audio_check,
+                            &imp.application_audio_check,
+                        );
+                        imp.audio_offered.set(
+                            audio_types.intersects(AudioType::SYSTEM | AudioType::APPLICATION),
+                        );
+                        imp.exclude_self_switch
+                            .set_visible(exclude_self_modes.contains(ExcludeSelfMode::AUDIO));
+                        widget.update_audio_rows();
                     }
 
                     if let Ok(devices) = available_devices().await {
@@ -185,6 +225,26 @@ impl RemoteDesktopPage {
         }
     }
 
+    fn update_audio_rows(&self) {
+        let imp = self.imp();
+        imp.audio_group
+            .set_visible(imp.screencast_switch.is_active() && imp.audio_offered.get());
+    }
+
+    /// Returns the selected audio types, `None` when audio isn't offered.
+    fn selected_audio_types(&self) -> Option<AudioType> {
+        let imp = self.imp();
+        imp.audio_group
+            .is_visible()
+            .then(|| checked_audio_types(&imp.system_audio_check, &imp.application_audio_check))
+    }
+
+    fn selected_exclude_self(&self) -> Option<ExcludeSelfMode> {
+        let imp = self.imp();
+        (imp.exclude_self_switch.is_visible() && imp.exclude_self_switch.is_active())
+            .then_some(ExcludeSelfMode::AUDIO)
+    }
+
     /// Returns the selected CursorMode
     fn selected_cursor_mode(&self) -> CursorMode {
         match self
@@ -210,8 +270,28 @@ impl RemoteDesktopPage {
         self.action_set_enabled("remote_desktop.stop", true);
 
         match self.remote().await {
-            Ok((_selected_devices, _streams, session, clipboard_enabled)) => {
+            Ok((_selected_devices, streams, fd, session, clipboard_enabled)) => {
                 imp.response_group.set_visible(true);
+                if let Some(fd) = fd {
+                    for stream in streams
+                        .iter()
+                        .filter(|stream| *stream.media_type() == MediaType::Audio)
+                    {
+                        let title = match stream.audio_type() {
+                            Some(AudioType::SYSTEM) => "System Audio",
+                            Some(AudioType::APPLICATION) => "Application Audio",
+                            _ => "Audio",
+                        };
+                        let row = adw::ActionRow::builder().title(title).build();
+                        let audio_level = AudioLevel::default();
+                        audio_level.set_hexpand(true);
+                        audio_level.set_valign(gtk::Align::Center);
+                        audio_level.set_pipewire_node_id(fd.as_fd(), stream.pipe_wire_node_id());
+                        row.add_suffix(&audio_level);
+                        imp.response_group.add(&row);
+                        imp.audio_rows.borrow_mut().push((row, audio_level));
+                    }
+                }
 
                 if let Some(old_session) = imp.session.lock().await.replace(session) {
                     spawn_tokio(async move {
@@ -239,6 +319,10 @@ impl RemoteDesktopPage {
         self.action_set_enabled("remote_desktop.stop", false);
 
         let imp = self.imp();
+        for (row, audio_level) in imp.audio_rows.take() {
+            audio_level.close_pipeline();
+            imp.response_group.remove(&row);
+        }
         if let Some(session) = imp.session.lock().await.take() {
             spawn_tokio(async move {
                 let _ = session.close().await;
@@ -250,7 +334,13 @@ impl RemoteDesktopPage {
 
     async fn remote(
         &self,
-    ) -> ashpd::Result<(DeviceType, Vec<Stream>, Session<RemoteDesktop>, bool)> {
+    ) -> ashpd::Result<(
+        DeviceType,
+        Vec<Stream>,
+        Option<OwnedFd>,
+        Session<RemoteDesktop>,
+        bool,
+    )> {
         let imp = self.imp();
         let root = self.native().unwrap();
         let identifier = WindowIdentifier::from_native(&root).await;
@@ -260,6 +350,8 @@ impl RemoteDesktopPage {
         let sources = self.selected_sources();
         let devices = self.selected_devices();
         let persist_mode = self.selected_persist_mode();
+        let audio_types = self.selected_audio_types();
+        let exclude_self = self.selected_exclude_self();
         let prev_token = imp
             .session_token
             .lock()
@@ -268,7 +360,7 @@ impl RemoteDesktopPage {
             .map(ToOwned::to_owned);
 
         self.info("Starting a remote desktop session");
-        let (response_devices, response_streams, session, new_token, clipboard_enabled) =
+        let (response_devices, response_streams, fd, session, new_token, clipboard_enabled) =
             spawn_tokio(async move {
                 let proxy = RemoteDesktop::new().await?;
                 let session = proxy.create_session(Default::default()).await?;
@@ -280,7 +372,7 @@ impl RemoteDesktopPage {
                     }
                 }
 
-                if is_screencast {
+                let screencast_proxy = if is_screencast {
                     let screencast_proxy = Screencast::new().await?;
                     screencast_proxy
                         .select_sources(
@@ -290,10 +382,15 @@ impl RemoteDesktopPage {
                                 .set_sources(sources)
                                 .set_multiple(multiple_sources)
                                 .set_restore_token(None)
-                                .set_persist_mode(PersistMode::DoNot),
+                                .set_persist_mode(PersistMode::DoNot)
+                                .set_audio_types(audio_types)
+                                .set_exclude_self(exclude_self),
                         )
                         .await?;
-                }
+                    Some(screencast_proxy)
+                } else {
+                    None
+                };
                 proxy
                     .select_devices(
                         &session,
@@ -309,9 +406,23 @@ impl RemoteDesktopPage {
                     .await?
                     .response()?;
 
+                let has_audio = response
+                    .streams()
+                    .iter()
+                    .any(|stream| *stream.media_type() == MediaType::Audio);
+                let fd = match screencast_proxy {
+                    Some(screencast_proxy) if has_audio => Some(
+                        screencast_proxy
+                            .open_pipe_wire_remote(&session, Default::default())
+                            .await?,
+                    ),
+                    _ => None,
+                };
+
                 ashpd::Result::Ok((
                     response.devices(),
                     response.streams().to_owned(),
+                    fd,
                     session,
                     response.restore_token().map(ToOwned::to_owned),
                     response.is_clipboard_enabled(),
@@ -326,6 +437,7 @@ impl RemoteDesktopPage {
         Ok((
             response_devices,
             response_streams,
+            fd,
             session,
             clipboard_enabled,
         ))

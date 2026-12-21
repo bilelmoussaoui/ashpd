@@ -30,6 +30,7 @@
     </method>
     <property name="AvailableSourceTypes" type="u" access="read"/>
     <property name="AvailableCursorModes" type="u" access="read"/>
+    <property name="AvailableAudioTypes" type="u" access="read"/>
     <property name="version" type="u" access="read"/>
   </interface>
 </node>
