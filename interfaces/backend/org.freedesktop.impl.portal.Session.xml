@@ -5,6 +5,8 @@
   <interface name="org.freedesktop.impl.portal.Session">
     <method name="Close">
     </method>
+    <signal name="Created">
+    </signal>
     <signal name="Closed">
     </signal>
     <property name="version" type="u" access="read"/>
